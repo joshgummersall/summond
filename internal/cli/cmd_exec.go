@@ -257,32 +257,53 @@ func (a *App) executeSpec(spec job.Spec, changedPaths []string, attempt int, sig
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	forwarded := false
+	var orphanCheck <-chan time.Time
 	for {
 		select {
 		case sig := <-sigs:
 			received = sig
-			forwardSignal(cmd.Process, sig, !forwarded)
+			if forwardSignal(cmd.Process, sig, !forwarded) {
+				ticker := time.NewTicker(orphanCheckInterval)
+				defer ticker.Stop()
+				orphanCheck = ticker.C
+			}
 			forwarded = true
+		case <-orphanCheck:
+			// A child that bash is forking when the group is signaled can miss
+			// the signal. It outlives bash and holds the output pipes open, so
+			// Wait blocks until it exits. Signal the group once more, but only
+			// after bash is gone: a job still shutting down is left alone.
+			if errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				_ = syscall.Kill(-os.Getpid(), syscall.SIGTERM)
+				orphanCheck = nil
+			}
 		case err := <-done:
 			return exitCodeOf(err), received, err
 		}
 	}
 }
 
-// forwardSignal passes sig on to the job. bash defers a trapped SIGTERM until
-// its foreground child exits, so signaling only bash would leave a long command
+// orphanCheckInterval is how often executeSpec checks, after it signals the
+// process group, whether the job's direct child has exited.
+const orphanCheckInterval = 100 * time.Millisecond
+
+// forwardSignal passes sig on to the job, and reports whether it signaled the
+// whole process group.
+//
+// bash defers a trapped SIGTERM until its foreground child exits, so signaling only bash would leave a long command
 // (such as brew) running until launchd escalates to SIGKILL and the run is never
 // recorded. When summond leads its process group, as it does under launchd, the
 // first SIGTERM goes to the whole group so every process in the job sees it.
 // Our own copy of that signal comes back on sigs, so this happens once; later
 // signals go to the direct child only. SIGINT and SIGHUP from a terminal
 // already reach the whole foreground group, so they are not re-sent to it.
-func forwardSignal(p *os.Process, sig os.Signal, first bool) {
+func forwardSignal(p *os.Process, sig os.Signal, first bool) bool {
 	if first && sig == syscall.SIGTERM && syscall.Getpgrp() == os.Getpid() {
 		_ = syscall.Kill(-os.Getpid(), syscall.SIGTERM)
-		return
+		return true
 	}
 	_ = p.Signal(sig)
+	return false
 }
 
 // exitCodeOf maps a cmd.Wait error to a shell-style exit code: 0 on success,

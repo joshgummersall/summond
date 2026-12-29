@@ -294,6 +294,9 @@ func TestExecRecordsRunStoppedBySIGTERM(t *testing.T) {
 	cases := map[string]string{
 		"command":       "command = \"/bin/sh\"\nargs = [\"-c\", \"touch $MARKER && exec sleep 30\"]",
 		"shell_command": "shell_command = \"touch $MARKER && sleep 30\"",
+		// The child outlives both bash and the first SIGTERM, as one that bash
+		// is forking when the group is signaled can.
+		"surviving child": `shell_command = '''/bin/bash -c "trap 'trap - TERM' TERM; touch $MARKER; for i in {1..300}; do sleep 0.1; done"; true'''`,
 	}
 	for name, job := range cases {
 		t.Run(name, func(t *testing.T) {

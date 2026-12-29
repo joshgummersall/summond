@@ -200,7 +200,10 @@ Keys must match [A-Za-z_][A-Za-z0-9_]*.
 Use KEY without =VALUE for secrets, so the value stays out of shell history and ps.
 On a terminal, summond prompts for the value and does not echo it. Otherwise it reads
 the value from stdin and removes one trailing newline. An empty value from stdin is an
-error; use KEY= to store an empty value.`,
+error; use KEY= to store an empty value.
+
+A job gets the new value at its next run. A job that is already running, such as a login
+job, keeps the old value until 'summond restart <name>'; 'summond apply' does not restart it.`,
 		Example: `  summond env set API_KEY                      # prompt with echo off
   pbpaste | summond env set API_KEY            # value from stdin
   sudo summond env set SVC_TOKEN               # daemon scope, prompt with echo off

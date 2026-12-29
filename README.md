@@ -51,6 +51,10 @@ summond apply
 
 That's it. There is no separate setup step: Summond creates its state directory on first use, generates and loads the launchd plist, creates and rotates log files, and tracks execution history. When you delete a job from the config, `summond apply --prune` removes it cleanly.
 
+`summond apply` reloads only the jobs whose definition changed. An unchanged job that is running keeps running, so a job can safely apply the config that defines it. If that job's own definition changed, the reload still stops its run, and can stop `apply` before it loads the job again or reaches later jobs. Run `summond apply` from outside the job to finish.
+
+To restart an unchanged login or boot job, use `summond restart <name>`; `apply` does not do it. Restart such a job after `summond env set` or a summond upgrade, because a running job keeps its old environment and its old copy of summond.
+
 `command`, `args`, `working_dir`, `watch_paths`, and `env` values all support `$VAR`/`${VAR}` expansion, resolved against summond's own environment when you run `apply`. Referencing an unset variable is an error rather than silently resolving to an empty string. `shell_command` is not expanded at apply time: bash expands it when the job runs, with the job's `env` and summond's runtime variables such as `$SUMMOND_JOB_NAME` set:
 
 ```toml
@@ -179,7 +183,7 @@ summond logs cleanup          # output from the last execution
 summond logs cleanup -f       # stream new output live
 summond exec cleanup          # run immediately in the foreground
 summond kill cleanup          # stop a running job and reconcile its state
-summond restart cleanup       # restart through launchd (useful for login jobs)
+summond restart cleanup       # restart through launchd (needed for unchanged login jobs)
 summond state cleanup         # full execution history as JSON
 ```
 
@@ -290,7 +294,7 @@ pbpaste | sudo summond env set API_KEY    # daemon jobs: reads the value from st
 summond env set LOG_LEVEL=debug           # not secret: value on the command line
 ```
 
-Set secrets with `KEY` alone, not `KEY=VALUE`, so the value stays out of shell history and `ps`. On a terminal, summond prompts for the value and does not echo it. Otherwise it reads the value from stdin and removes one trailing newline (`\n` or `\r\n`). An empty value from stdin is an error; `KEY=` stores an empty value on purpose. Every value set is injected into each job of its scope at runtime.
+Set secrets with `KEY` alone, not `KEY=VALUE`, so the value stays out of shell history and `ps`. On a terminal, summond prompts for the value and does not echo it. Otherwise it reads the value from stdin and removes one trailing newline (`\n` or `\r\n`). An empty value from stdin is an error; `KEY=` stores an empty value on purpose. Every value set is injected into each job of its scope when a run starts. A job that is already running, such as a login job, keeps the old values until you run `summond restart <name>`; `summond apply` does not restart it.
 
 Each scope has its own env file, `env.json` in its state directory, written with mode 0600. summond passes it to each job through the process environment, never on the command line, so values do not show in `ps`. Per-job `[jobs.name.env]` values are merged on top, and summond's `SUMMOND_*` variables on top of both.
 
