@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +20,14 @@ func (a *App) newApplyCommand() *cobra.Command {
 		Long: `Apply jobs from a TOML config file, creating or updating launchd jobs as needed.
 
 If [file] is omitted, reads ./summond.toml.
+
+A job that is loaded and whose definition did not change is left alone, so a running
+job keeps running. Adding or changing a job loads its new definition, which stops the
+job if it is running. To restart an unchanged job, such as a login job that must pick
+up a new 'summond env' value, use 'summond restart <name>'.
+
+If a job runs apply and its own definition changed, the reload stops that run and can
+leave the job unloaded. Run apply again from outside the job to finish.
 
 The top-level 'target' key sets the target of every job in the file: "agent" (the
 default) or "daemon". Apply agent configs with 'summond apply' and daemon configs with
@@ -71,19 +80,28 @@ Exits with code 1 if any job fails to apply, even if other jobs succeeded.`,
 			if err != nil {
 				return err
 			}
-			applied := 0
+			applied, unchanged := 0, 0
 			var failures []string
 			for _, spec := range specs {
 				spec.EnvironmentFilePath = a.store.EnvFilePath()
 				spec.RuntimeBinaryPath = runtimePath
-				if _, err := a.applySpec(spec); err != nil {
+				_, reloaded, err := a.applySpec(spec)
+				if err != nil {
 					failures = append(failures, fmt.Sprintf("%s: %v", spec.Name, err))
 					continue
 				}
 				applied++
+				if !reloaded {
+					unchanged++
+				}
 			}
 			if _, err := fmt.Fprintf(a.stdout, "applied %d job(s)\n", applied); err != nil {
 				return err
+			}
+			if unchanged > 0 {
+				if _, err := fmt.Fprintf(a.stdout, "%d unchanged, not reloaded (to restart one: summond restart <name>)\n", unchanged); err != nil {
+					return err
+				}
 			}
 			if len(failures) > 0 {
 				if _, err := fmt.Fprintf(a.stdout, "failed %d job(s):\n", len(failures)); err != nil {
@@ -183,35 +201,55 @@ func (a *App) orphanedManagedJobs(desiredSpecs []job.Spec) ([]job.Spec, error) {
 	return orphaned, nil
 }
 
-func (a *App) applySpec(spec job.Spec) (job.Spec, error) {
+// applySpec installs spec and loads it into launchd. A loaded job whose
+// definition did not change is not reloaded: a reload stops a running job, and
+// that job may be the one that runs this apply.
+func (a *App) applySpec(spec job.Spec) (installed job.Spec, reloaded bool, err error) {
 	a.logger.Debug("reconciling job", "name", spec.Name, "target", spec.Target, "trigger", spec.Trigger, "schedule", spec.Schedule.Kind)
 	previous, hadPrevious, previousLoaded, err := a.captureApplyState(spec.ManagedKey())
 	if err != nil {
-		return job.Spec{}, err
+		return job.Spec{}, false, err
 	}
-	installed, err := a.store.Install(spec)
+	unchanged := previousLoaded && a.plistUnchanged(spec)
+	installed, err = a.store.Install(spec)
 	if err != nil {
-		return job.Spec{}, err
+		return job.Spec{}, false, err
+	}
+	if unchanged && a.verifyLoadedJob(installed) == nil {
+		a.logger.Debug("job unchanged, not reloading", "name", installed.Name)
+		return installed, false, nil
 	}
 	if loaded, err := a.isLoaded(installed); err != nil {
 		a.logger.Debug("load-state check failed", "name", installed.Name, "error", err)
-		return installed, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("load-state check failed: %w", err))
+		return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("load-state check failed: %w", err))
 	} else if loaded {
 		a.logger.Debug("job already loaded, bootout before bootstrap", "name", installed.Name)
 		if err := a.runner.Bootout(installed); err != nil {
 			a.logger.Debug("bootout before bootstrap failed", "name", installed.Name, "error", err)
-			return installed, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootout before bootstrap failed: %w", err))
+			return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootout before bootstrap failed: %w", err))
 		}
 	}
 	if err := a.runner.Bootstrap(installed); err != nil {
 		a.logger.Debug("bootstrap failed", "name", installed.Name, "error", err)
-		return installed, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootstrap failed: %w", err))
+		return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootstrap failed: %w", err))
 	}
 	if err := a.verifyLoadedJob(installed); err != nil {
 		a.logger.Debug("loaded job verification failed", "name", installed.Name, "error", err)
-		return installed, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, true, fmt.Errorf("loaded job verification failed: %w", err))
+		return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, true, fmt.Errorf("loaded job verification failed: %w", err))
 	}
-	return installed, nil
+	return installed, true, nil
+}
+
+// plistUnchanged reports whether installing spec would write the plist that is
+// already on disk. The plist holds the spec checksum, so this also covers
+// fields that launchd does not see, such as the command.
+func (a *App) plistUnchanged(spec job.Spec) bool {
+	prepared, content, err := a.store.PrepareInstall(spec)
+	if err != nil {
+		return false
+	}
+	current, err := os.ReadFile(prepared.PlistPath)
+	return err == nil && bytes.Equal(current, content)
 }
 
 func (a *App) captureApplyState(key string) (job.Spec, bool, bool, error) {

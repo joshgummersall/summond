@@ -218,7 +218,7 @@ time-of-day range instead of the full day: morning (05:00-11:59), afternoon
 				return err
 			}
 			spec.RuntimeBinaryPath = runtimePath
-			if _, err := a.applySpec(spec); err != nil {
+			if _, _, err := a.applySpec(spec); err != nil {
 				return err
 			}
 			_, err = fmt.Fprintf(a.stdout, "added %s\n", spec.Name)

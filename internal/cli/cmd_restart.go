@@ -17,7 +17,9 @@ func (a *App) newRestartCommand() *cobra.Command {
 
 If the job is running, launchd stops it and starts a new instance; otherwise
 launchd starts it. The interrupted run is recorded as killed. Use this for
-login and boot jobs, which launchd starts only once at load time.`,
+login and boot jobs, which launchd starts only once at load time: 'summond apply'
+does not restart a job whose definition did not change, so restart the job yourself
+after 'summond env set' or a summond upgrade.`,
 		Example: `  summond restart my-login-job`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

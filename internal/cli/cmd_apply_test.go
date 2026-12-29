@@ -461,7 +461,7 @@ func TestApplyUsesChecksumForVerificationWhenAvailable(t *testing.T) {
 	if err := app.run([]string{"apply", configPath}); err != nil {
 		t.Fatalf("apply error = %v", err)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n" {
+	if got := stdout.String(); got != "applied 1 job(s)\n1 unchanged, not reloaded (to restart one: summond restart <name>)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 }
@@ -751,7 +751,7 @@ func TestApplyWithPruneReportsNoJobsToPrune(t *testing.T) {
 	if err := app.run([]string{"apply", "--prune", configPath}); err != nil {
 		t.Fatalf("apply error = %v", err)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n" {
+	if got := stdout.String(); got != "applied 1 job(s)\n1 unchanged, not reloaded (to restart one: summond restart <name>)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 }
@@ -933,5 +933,30 @@ func TestApplyReloadsOnlyChangedJobs(t *testing.T) {
 	}
 	if got := strings.Join(runner.bootstrapped, ","); got != "edited" {
 		t.Errorf("bootstrapped = %q, want only the changed job", got)
+	}
+}
+
+func TestApplyLoadsUnchangedJobThatIsNotLoaded(t *testing.T) {
+	app := newTestApp(t)
+	var stdout bytes.Buffer
+	app.stdout = &stdout
+	runner := app.runner.(*fakeRunner)
+	configPath := writeTestConfig(t, "[jobs.cleanup]", `command = "/bin/echo"`, `schedule = "login"`)
+	if err := app.run([]string{"apply", configPath}); err != nil {
+		t.Fatalf("first apply error = %v", err)
+	}
+	runner.bootedOut, runner.bootstrapped = nil, nil
+	runner.printCalls = nil
+	runner.printErr = map[string]error{"cleanup": errors.New("Could not find service")}
+	stdout.Reset()
+
+	if err := app.run([]string{"apply", configPath}); err != nil {
+		t.Fatalf("second apply error = %v", err)
+	}
+	if got := strings.Join(runner.bootstrapped, ","); got != "cleanup" {
+		t.Errorf("bootstrapped = %q, want cleanup", got)
+	}
+	if got := stdout.String(); got != "applied 1 job(s)\n" {
+		t.Errorf("stdout = %q", got)
 	}
 }
