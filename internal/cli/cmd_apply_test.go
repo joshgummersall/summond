@@ -889,3 +889,49 @@ func TestApplyInDaemonScopeMakesStateOwnerOnly(t *testing.T) {
 		t.Fatalf("runtime binary mode = %o, want executable by owner", info.Mode().Perm())
 	}
 }
+
+// Reloading a job stops it if it is running. A job that applies its own config
+// therefore kills its own run, so apply must leave an unchanged, loaded job alone.
+func TestApplyReloadsOnlyChangedJobs(t *testing.T) {
+	app := newTestApp(t)
+	app.stdout = &bytes.Buffer{}
+	runner := app.runner.(*fakeRunner)
+	configPath := filepath.Join(t.TempDir(), "summond.toml")
+	apply := func(editedHour string) (steadyChecksum string) {
+		t.Helper()
+		data := strings.Join([]string{
+			"[jobs.steady]",
+			`command = "/bin/echo"`,
+			`schedule = "login"`,
+			"",
+			"[jobs.edited]",
+			`command = "/bin/echo"`,
+			`schedule = "daily"`,
+			"hour = " + editedHour,
+			"minute = 45",
+		}, "\n")
+		if err := os.WriteFile(configPath, []byte(data), 0o644); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		runner.bootedOut, runner.bootstrapped = nil, nil
+		if err := app.run([]string{"apply", configPath}); err != nil {
+			t.Fatalf("apply error = %v", err)
+		}
+		spec, err := app.loadManagedSpec("steady")
+		if err != nil {
+			t.Fatalf("loadManagedSpec() error = %v", err)
+		}
+		return spec.Checksum
+	}
+
+	before := apply("3")
+	if after := apply("4"); after != before {
+		t.Fatalf("steady checksum changed from %s to %s", before, after)
+	}
+	if got := strings.Join(runner.bootedOut, ","); got != "edited" {
+		t.Errorf("bootedOut = %q, want only the changed job", got)
+	}
+	if got := strings.Join(runner.bootstrapped, ","); got != "edited" {
+		t.Errorf("bootstrapped = %q, want only the changed job", got)
+	}
+}
