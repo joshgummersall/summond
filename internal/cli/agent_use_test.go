@@ -187,6 +187,35 @@ func TestInterruptedRunIsNotShownAsRunning(t *testing.T) {
 	}
 }
 
+func TestKillReportsDelayedRun(t *testing.T) {
+	app, stdout, _ := newOutputApp(t, map[string]string{"a": "true"})
+	key := mustLoad(t, app, "a").ManagedKey()
+	runner := &fakeRunner{printText: map[string]string{"a": "\tstate = spawn scheduled\n"}}
+	app.runner = runner
+	kill := func(when string) {
+		t.Helper()
+		stdout.Reset()
+		if err := app.run([]string{"kill", "a"}); err == nil || !strings.Contains(err.Error(), "launchd will start it") {
+			t.Errorf("%s: kill error = %v", when, err)
+		}
+		if got := stdout.String(); got != "" {
+			t.Errorf("%s: stdout = %q", when, got)
+		}
+	}
+	kill("never ran")
+	if err := app.run([]string{"exec", "a"}); err != nil {
+		t.Fatal(err)
+	}
+	kill("last run finished")
+	if err := app.store.RecordExecutionStart(key, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	kill("last run interrupted")
+	if got := mustLoad(t, app, "a"); got.RunCount != 1 || got.LastFinishedAt != nil {
+		t.Errorf("kill changed the recorded state: %+v", got)
+	}
+}
+
 func TestExecSkipExitCode(t *testing.T) {
 	app, _, _ := newOutputApp(t, map[string]string{"a": "true"})
 	unlock, acquired, err := app.store.TryLockExecution(mustLoad(t, app, "a").ManagedKey())

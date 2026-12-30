@@ -23,7 +23,11 @@ is already gone, the state is reconciled: if launchd reports a clean exit code
 the run is recorded as successful; otherwise it is marked as failed.
 
 kill stops only runs that launchd started. If a manual 'summond exec' is running the job,
-kill changes nothing and exits with code 1; stop that process instead.`,
+kill changes nothing and exits with code 1; stop that process instead.
+
+launchd can delay a new run for about 10 seconds after a restart. During the delay there
+is no process to stop, so kill changes nothing and exits with code 1. Run kill again once
+the job starts.`,
 		Example: `  summond kill my-job`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -31,6 +35,13 @@ kill changes nothing and exits with code 1; stop that process instead.`,
 			spec, err := a.loadManagedSpec(name)
 			if err != nil {
 				return err
+			}
+
+			printText, printErr := a.runner.Print(spec)
+			// launchctl cannot cancel a delayed run, and reloading the job would
+			// start it if it is a login or boot job.
+			if printErr == nil && strings.Contains(printText, "state = spawn scheduled") {
+				return fmt.Errorf("%s is not running yet, but launchd will start it within about 10 seconds; run summond kill %s again once it starts", spec.Name, spec.ManagedKey())
 			}
 
 			if spec.LastStartedAt == nil || spec.LastFinishedAt != nil {
@@ -42,7 +53,6 @@ kill changes nothing and exits with code 1; stop that process instead.`,
 			startedAt := *spec.LastStartedAt
 			record := job.ExecutionRecord{StartedAt: startedAt, FinishedAt: &now}
 
-			printText, printErr := a.runner.Print(spec)
 			processRunning := printErr == nil && strings.Contains(printText, "state = running")
 
 			if processRunning {
