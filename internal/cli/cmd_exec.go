@@ -96,7 +96,12 @@ its normal schedule. stdout and stderr are written to the terminal and appended 
 job's log files, so 'summond logs' shows manual runs too. The execution is
 recorded in the job's state (last run time, exit code, run count).
 
-Exits with the job's exit code. A non-zero exit means the job itself failed, not summond.`,
+exec does not go through launchd, so it works even if launchd does not have the job
+loaded. To test the job the way launchd runs it, use 'summond restart --wait <name>'.
+
+Exits with the job's exit code. If the job is already running and does not allow
+overlapping runs, exec does not run it and exits with code 75. An unknown job name or
+another summond error exits with code 1.`,
 		Example: `  summond exec my-job`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -109,7 +114,7 @@ Exits with the job's exit code. A non-zero exit means the job itself failed, not
 			// A job launched by launchd for an IOKit event must consume the
 			// event, or launchd relaunches it every ThrottleInterval forever.
 			// Skip for manual runs (parent is a shell, not launchd).
-			if spec.Trigger == job.TriggerUSBAttach && os.Getppid() == 1 {
+			if spec.Trigger == job.TriggerUSBAttach && a.startedByLaunchd() {
 				delivered := xpcevent.ConsumeIOKitMatching(3 * time.Second)
 				a.logger.Debug("consumed iokit matching event", "delivered", delivered)
 			}
@@ -120,7 +125,11 @@ Exits with the job's exit code. A non-zero exit means the job itself failed, not
 				}
 				if !acquired {
 					fmt.Fprintf(a.stderr, "summond: %s is already running, skipping this run (concurrency=false)\n", spec.Name)
-					return nil
+					// For launchd a skipped overlap is normal, not a failure.
+					if a.startedByLaunchd() {
+						return nil
+					}
+					return ExitError{Code: exitSkipped}
 				}
 				defer unlock()
 			}
@@ -137,6 +146,29 @@ Exits with the job's exit code. A non-zero exit means the job itself failed, not
 	}
 }
 
+// exitSkipped is exec's exit code for a run it skipped because the job was
+// already running (EX_TEMPFAIL).
+const exitSkipped = 75
+
+// logSize returns the size of the log at path, or 0 if it does not exist.
+func logSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// logRangeSince returns the range from start to the current end of the log at
+// path, or nil if the log shrank, which means an overlapping run rotated it.
+func logRangeSince(path string, start int64) *job.LogRange {
+	end := logSize(path)
+	if end < start {
+		return nil
+	}
+	return &job.LogRange{Start: start, End: end}
+}
+
 // runAndRecord runs spec with retries and records the run in the store. runErr is
 // the job's own failure; err is a failure to record state.
 //
@@ -151,10 +183,17 @@ func (a *App) runAndRecord(spec job.Spec) (exitCode int, runErr error, err error
 
 	changedPaths, newFingerprints := watchChanges(spec, store)
 	for _, path := range []string{spec.StdoutPath, spec.StderrPath} {
-		if err := rotateLog(path, logRotateMaxBytes, store.Paths().FileMode()); err != nil {
+		rotated, err := rotateLog(path, logRotateMaxBytes, store.Paths().FileMode())
+		if err != nil {
 			a.logger.Debug("rotate job log", "path", path, "error", err)
 		}
+		if rotated {
+			if err := store.ForgetLogRanges(spec.ManagedKey(), path); err != nil {
+				return 0, nil, err
+			}
+		}
 	}
+	stdoutStart, stderrStart := logSize(spec.StdoutPath), logSize(spec.StderrPath)
 	startedAt := time.Now()
 	if err := store.RecordExecutionStart(spec.ManagedKey(), startedAt); err != nil {
 		return 0, nil, err
@@ -163,6 +202,7 @@ func (a *App) runAndRecord(spec job.Spec) (exitCode int, runErr error, err error
 	maxAttempts := 1 + spec.RetryAttempts
 	delay := time.Duration(spec.RetryDelaySeconds) * time.Second
 	var received os.Signal
+	attempts := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			select {
@@ -179,6 +219,7 @@ func (a *App) runAndRecord(spec job.Spec) (exitCode int, runErr error, err error
 				}
 			}
 		}
+		attempts++
 		exitCode, received, runErr = a.executeSpec(spec, changedPaths, attempt, sigs)
 		if runErr == nil || received != nil {
 			break
@@ -190,7 +231,14 @@ func (a *App) runAndRecord(spec job.Spec) (exitCode int, runErr error, err error
 	}
 
 	finishedAt := time.Now()
-	record := job.ExecutionRecord{StartedAt: startedAt, FinishedAt: &finishedAt, ExitCode: &exitCode}
+	record := job.ExecutionRecord{
+		StartedAt:   startedAt,
+		FinishedAt:  &finishedAt,
+		ExitCode:    &exitCode,
+		Attempts:    attempts,
+		StdoutRange: logRangeSince(spec.StdoutPath, stdoutStart),
+		StderrRange: logRangeSince(spec.StderrPath, stderrStart),
+	}
 	if runErr != nil {
 		record.Error = runErr.Error()
 	}
@@ -330,45 +378,48 @@ var logRotateMaxBytes int64 = 5 << 20
 // instead of renaming so that a file launchd already opened (O_APPEND, via the
 // plist) keeps writing to path, and teeToLog still sees it as the same file.
 // Both files end up with no permission bits that mode does not allow, so a
-// daemon log stays owner-only after rotation.
-func rotateLog(path string, max int64, mode os.FileMode) error {
+// daemon log stays owner-only after rotation. rotated reports whether it did.
+func rotateLog(path string, max int64, mode os.FileMode) (rotated bool, err error) {
 	if path == "" {
-		return nil
+		return false, nil
 	}
 	if err := state.Tighten(path, mode); err != nil {
-		return err
+		return false, err
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	if info.Size() <= max {
-		return nil
+		return false, nil
 	}
 	src, err := os.Open(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer src.Close()
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".1.tmp-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmpPath := tmp.Name()
 	_, copyErr := io.Copy(tmp, src)
 	closeErr := tmp.Close()
 	if err := errors.Join(copyErr, closeErr, os.Chmod(tmpPath, info.Mode().Perm())); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmpPath, path+".1"); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return false, err
 	}
-	return os.Truncate(path, 0)
+	if err := os.Truncate(path, 0); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // teeToLog also writes w's output to the job log at path, so manual runs land

@@ -77,6 +77,7 @@ Config file format, with every key:
 				warnUnsafeDaemonJobs(a.stderr, file.Specs)
 			}
 			specs := file.Specs
+			warnMissingCommands(a.stderr, specs)
 			a.logger.Debug("loaded config", "path", filePath, "jobs", len(specs))
 			if err := a.checkCollisionsWithManagedJobs(specs); err != nil {
 				return err

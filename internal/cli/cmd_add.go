@@ -206,6 +206,7 @@ time-of-day range instead of the full day: morning (05:00-11:59), afternoon
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
+			warnMissingCommands(a.stderr, []job.Spec{spec})
 			if target == job.TargetDaemon {
 				warnUnsafeDaemonJobs(a.stderr, []job.Spec{spec})
 			}
@@ -253,6 +254,11 @@ func (a *App) printAddPlan(spec job.Spec) error {
 	}
 	if _, err := fmt.Fprintf(a.stdout, "- create %s job: %s (%s)\n", prepared.Target, prepared.Name, describeTriggerOrSchedule(prepared)); err != nil {
 		return err
+	}
+	if prepared.RetryAttempts > 0 {
+		if _, err := fmt.Fprintf(a.stdout, "- retry a failed run up to %d time(s), first after %ds\n", prepared.RetryAttempts, prepared.RetryDelaySeconds); err != nil {
+			return err
+		}
 	}
 	if _, err := fmt.Fprintf(a.stdout, "- write plist: %s\n", prepared.PlistPath); err != nil {
 		return err

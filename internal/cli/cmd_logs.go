@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 
+	"github.com/joshgummersall/summond/internal/job"
 	"github.com/spf13/cobra"
 )
 
 func (a *App) newLogsCommand() *cobra.Command {
 	var lineCount int
 	var follow bool
+	var run int
 	cmd := &cobra.Command{
 		Use:   "logs <name>",
 		Short: "Print job logs",
@@ -20,12 +23,19 @@ func (a *App) newLogsCommand() *cobra.Command {
 
 By default, only output from the most recent execution is shown. Use -n to show
 the last N lines of the full log file instead. Use -f to stream new output as it
-is appended, similar to 'tail -f'. Press Ctrl-C to stop following.
+is appended, similar to 'tail -f'. Press Ctrl-C to stop following. Use --run N to show
+the output of an earlier finished run: 1 is the latest, 2 the one before it, in the order
+of recent_runs in 'summond state <name>', which keeps the last 10. Output of overlapping
+runs is mixed.
+
+The job's stdout goes to stdout and its stderr to stderr. If there is no output to show,
+logs says why on stderr.
 
 Before each run, summond rotates a log larger than 5 MiB: it copies the log to
-<log>.1 and truncates it. If the job has never run, the log files may not exist yet.`,
+<log>.1 and truncates it. --run cannot show output from before a rotation.`,
 		Example: `  summond logs my-job
   summond logs my-job -n 100
+  summond logs my-job --run 2
   summond logs my-job -f`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -36,9 +46,16 @@ Before each run, summond rotates a log larger than 5 MiB: it copies the log to
 			if lineCount < 0 {
 				return errors.New("logs requires -n >= 0")
 			}
+			byRun := cmd.Flags().Changed("run")
+			if byRun && (follow || !lastRun) {
+				return errors.New("logs --run cannot be combined with -f or -n")
+			}
 			spec, err := a.loadManagedSpec(name)
 			if err != nil {
 				return err
+			}
+			if byRun {
+				return a.printRunLogs(spec, run)
 			}
 			type logTarget struct {
 				logTailTarget
@@ -55,6 +72,10 @@ Before each run, summond rotates a log larger than 5 MiB: it copies the log to
 				return errors.New("no log path configured")
 			}
 			if !follow {
+				if lastRun && logSize(spec.StdoutPath) <= spec.LastStdoutOffset && logSize(spec.StderrPath) <= spec.LastStderrOffset {
+					fmt.Fprintf(a.stderr, "summond: %s\n", describeNoOutput(spec))
+					return nil
+				}
 				for _, target := range targets {
 					if lastRun {
 						if err := a.runTailFromOffset(target.logTailTarget, target.offset); err != nil {
@@ -94,8 +115,71 @@ Before each run, summond rotates a log larger than 5 MiB: it copies the log to
 		},
 	}
 	cmd.Flags().IntVarP(&lineCount, "lines", "n", 40, "number of lines to print (disables last-run mode)")
+	cmd.Flags().IntVar(&run, "run", 0, "show the Nth latest finished run (1 = latest)")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "stream appended output (like tail -f); press Ctrl-C to stop")
 	return cmd
+}
+
+// describeNoOutput says why the last run of spec has no output to show.
+func describeNoOutput(spec job.Spec) string {
+	switch {
+	case spec.LastStartedAt == nil:
+		return spec.Name + " has not run yet"
+	case spec.LastFinishedAt == nil:
+		return spec.Name + " has written no output in its current run"
+	case spec.LastError != "":
+		return fmt.Sprintf("the last run of %s wrote no output and failed: %s", spec.Name, spec.LastError)
+	default:
+		return fmt.Sprintf("the last run of %s wrote no output", spec.Name)
+	}
+}
+
+// printRunLogs prints the output of the nth latest finished run, counted
+// from 1.
+func (a *App) printRunLogs(spec job.Spec, n int) error {
+	if n < 1 || n > len(spec.RecentRuns) {
+		return fmt.Errorf("logs --run %d: %s has %d recorded run(s)", n, spec.Name, len(spec.RecentRuns))
+	}
+	run := spec.RecentRuns[n-1]
+	printed, missing := false, false
+	for _, stream := range []struct {
+		path   string
+		output io.Writer
+		span   *job.LogRange
+	}{
+		{spec.StdoutPath, a.stdout, run.StdoutRange},
+		{spec.StderrPath, a.stderr, run.StderrRange},
+	} {
+		if stream.span == nil {
+			missing = true
+			fmt.Fprintf(a.stderr, "summond: this run's output is not in %s; it was rotated to %s.1 or not recorded\n", stream.path, stream.path)
+			continue
+		}
+		if stream.span.End == stream.span.Start {
+			continue
+		}
+		printed = true
+		if err := copyLogRange(stream.output, stream.path, *stream.span); err != nil {
+			return err
+		}
+	}
+	if missing {
+		return ExitError{Code: 1}
+	}
+	if !printed {
+		fmt.Fprintf(a.stderr, "summond: this run of %s wrote no output\n", spec.Name)
+	}
+	return nil
+}
+
+func copyLogRange(w io.Writer, path string, span job.LogRange) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = io.Copy(w, io.NewSectionReader(file, span.Start, span.End-span.Start))
+	return err
 }
 
 func logsTailArgs(lineCount int, follow bool, path string) []string {

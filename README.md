@@ -51,7 +51,7 @@ summond apply
 
 That's it. There is no separate setup step: Summond creates its state directory on first use, generates and loads the launchd plist, creates and rotates log files, and tracks execution history. When you delete a job from the config, `summond apply --prune` removes it cleanly.
 
-`summond apply` reloads only the jobs whose definition changed. An unchanged job that is running keeps running, so a job can safely apply the config that defines it. If that job's own definition changed, the reload still stops its run, and can stop `apply` before it loads the job again or reaches later jobs. Run `summond apply` from outside the job to finish.
+`summond apply` reloads only the jobs whose definition changed, and prints `create`, `update`, `load`, or `unchanged` for each job. `summond apply --dry-run` prints the same without changing anything. `summond apply --help` lists every config key. An unchanged job that is running keeps running, so a job can safely apply the config that defines it. If that job's own definition changed, the reload still stops its run, and can stop `apply` before it loads the job again or reaches later jobs. Run `summond apply` from outside the job to finish.
 
 To restart an unchanged login or boot job, use `summond restart <name>`; `apply` does not do it. Restart such a job after `summond env set` or a summond upgrade, because a running job keeps its old environment and its old copy of summond.
 
@@ -178,14 +178,25 @@ Shell commands and plist XML are syntax-highlighted if [`bat`](https://github.co
 ## Logs, status, and execution history
 
 ```sh
-summond list                  # all jobs with last-run status
+summond list                  # all jobs with last-run status, and whether launchd has them loaded
 summond logs cleanup          # output from the last execution
+summond logs cleanup --run 2  # output from the run before the last one
 summond logs cleanup -f       # stream new output live
 summond exec cleanup          # run immediately in the foreground
 summond kill cleanup          # stop a running job and reconcile its state
 summond restart cleanup       # restart through launchd (needed for unchanged login jobs)
-summond state cleanup         # full execution history as JSON
+summond restart --wait cleanup  # the same, then exit with the job's exit code
+summond state cleanup         # job state and recent runs as JSON
 ```
+
+`exec` runs the job directly, so it works even when launchd does not have the job loaded. To test what launchd does, use `restart --wait`.
+
+## Scripts and agents
+
+- `summond list --json` and `summond state <job>` print `key`, `loaded` (whether launchd has the job), and `status` (`never`, `running`, `interrupted`, `ok`, or `failed`).
+- `list --json` hides the values of per-job `env`, and `summond env list --keys` prints only names. `state` and `plist` show the values of per-job `env`.
+- Prompts fail with exit code 1 when stdin has no answer. Use `apply --prune` and `uninstall --yes`.
+- `exec` and `restart --wait` exit with the job's exit code. `exec` exits 75 if it skipped the run because the job is already running. `restart --wait` exits 124 if the job does not finish before `--timeout`.
 
 Stdout and stderr go to `stdout.log` and `stderr.log` in the job's directory under `jobs/` in the summond state directory. `summond cd <job>` takes you there.
 
@@ -259,7 +270,7 @@ fi
 do-the-actual-work
 ```
 
-Retry annotations (`[summond] retry attempt N/M after Xs`) are written to the job's stderr log between attempts.
+A run and its retries count as one run. `summond state` shows its number of `attempts`.
 
 ## Concurrency
 

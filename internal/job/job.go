@@ -87,6 +87,19 @@ type ExecutionRecord struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	ExitCode   *int       `json:"exit_code,omitempty"`
 	Error      string     `json:"error,omitempty"`
+	// Attempts counts the first try and its retries. It is 0 for a run that
+	// did not record it.
+	Attempts int `json:"attempts,omitempty"`
+	// StdoutRange and StderrRange locate the run's output in the job logs.
+	// They are nil when that output is not recorded or no longer in the log.
+	StdoutRange *LogRange `json:"stdout_range,omitempty"`
+	StderrRange *LogRange `json:"stderr_range,omitempty"`
+}
+
+// LogRange is the byte range [Start, End) of a log file.
+type LogRange struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
 }
 
 type Spec struct {
@@ -122,9 +135,9 @@ type Spec struct {
 	LastError               string            `json:"last_error,omitempty"`
 	LastStdoutOffset        int64             `json:"last_stdout_offset,omitempty"`
 	LastStderrOffset        int64             `json:"last_stderr_offset,omitempty"`
-	RunCount                int               `json:"run_count,omitempty"`
-	SuccessCount            int               `json:"success_count,omitempty"`
-	FailureCount            int               `json:"failure_count,omitempty"`
+	RunCount                int               `json:"run_count"`
+	SuccessCount            int               `json:"success_count"`
+	FailureCount            int               `json:"failure_count"`
 	RecentRuns              []ExecutionRecord `json:"recent_runs,omitempty"`
 	WatchFingerprints       map[string]string `json:"watch_fingerprints,omitempty"`
 }

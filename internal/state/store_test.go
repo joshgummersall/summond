@@ -466,3 +466,74 @@ func TestStoreLooksUpJobsByExactManagedKey(t *testing.T) {
 		t.Fatalf("G.backup metadata missing after bare-name calls: %v", err)
 	}
 }
+
+// restart and kill record the run they stop, and the stopped process records
+// it too, in either order.
+func TestRecordExecutionFinishMergesRecordsOfOneRun(t *testing.T) {
+	started := time.Now().Add(-time.Minute)
+	finished := time.Now()
+	record := func(code int, message string) job.ExecutionRecord {
+		return job.ExecutionRecord{StartedAt: started, FinishedAt: &finished, ExitCode: &code, Error: message}
+	}
+	killed := job.ExecutionRecord{StartedAt: started, FinishedAt: &finished, Error: KilledError}
+	tests := []struct {
+		name      string
+		records   []job.ExecutionRecord
+		code      int
+		message   string
+		successes int
+	}{
+		{"killed first", []job.ExecutionRecord{killed, record(143, "signal: terminated")}, 143, KilledError, 0},
+		{"killed last", []job.ExecutionRecord{record(143, "signal: terminated"), killed}, 143, KilledError, 0},
+		{"clean exit after kill", []job.ExecutionRecord{killed, record(0, "")}, 0, "", 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewStore(Paths{Home: filepath.Join(dir, "state"), LaunchDir: filepath.Join(dir, "agents")})
+			spec := installHello(t, store)
+			key := spec.ManagedKey()
+			if err := store.RecordExecutionStart(key, started); err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range tt.records {
+				if err := store.RecordExecutionFinish(key, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := store.Load(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.RunCount != 1 || got.SuccessCount != tt.successes || got.FailureCount != 1-tt.successes || len(got.RecentRuns) != 1 {
+				t.Errorf("counts = %d/%d/%d, runs = %+v", got.RunCount, got.SuccessCount, got.FailureCount, got.RecentRuns)
+			}
+			if got.LastExitCode == nil || *got.LastExitCode != tt.code || got.LastError != tt.message {
+				t.Errorf("last = %v %q, want %d %q", got.LastExitCode, got.LastError, tt.code, tt.message)
+			}
+		})
+	}
+}
+
+func TestRecordExecutionFinishKeepsNewerRunAsLast(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(Paths{Home: filepath.Join(dir, "state"), LaunchDir: filepath.Join(dir, "agents")})
+	key := installHello(t, store).ManagedKey()
+	older, newer := time.Now().Add(-time.Minute), time.Now()
+	for _, started := range []time.Time{older, newer} {
+		if err := store.RecordExecutionStart(key, started); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := 0
+	if err := store.RecordExecutionFinish(key, job.ExecutionRecord{StartedAt: older, FinishedAt: &newer, ExitCode: &code}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastStartedAt.Equal(newer) || got.LastFinishedAt != nil || got.RunCount != 1 {
+		t.Fatalf("last started %v finished %v, count %d", got.LastStartedAt, got.LastFinishedAt, got.RunCount)
+	}
+}

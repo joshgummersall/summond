@@ -39,6 +39,7 @@ type App struct {
 	logger       *slog.Logger
 	promptReader *bufio.Reader
 	geteuid      func() int
+	getppid      func() int
 }
 
 // NewApp builds an App for one scope. store and runner must belong to the
@@ -51,6 +52,7 @@ func NewApp(stdin io.Reader, stdout io.Writer, store *state.Store, runner launch
 		store:   store,
 		runner:  runner,
 		geteuid: os.Geteuid,
+		getppid: os.Getppid,
 	}
 }
 
@@ -84,6 +86,7 @@ func (a *App) run(args []string) error {
 func (a *App) newRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "summond",
+		Version:       version,
 		Short:         "Manage friendly launchd jobs",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -95,10 +98,13 @@ Every command acts on one scope only and never prompts for sudo on its own.
 Exit codes:
   0   success
   1   error (bad arguments, job not found, command failed, etc.)
-  N   exec: exits with the job's own exit code (non-zero means the job failed, not summond)
+  N   exec, restart --wait: the job's own exit code
+  75  exec: skipped, because the job is already running
+  124 restart --wait: the job did not finish before --timeout
   N   cd: exits with the shell's exit code when used interactively`,
 	}
 
+	root.SetVersionTemplate("summond {{.Version}}\n")
 	verbosity := root.PersistentFlags().CountP("verbose", "v", "increase verbosity")
 	root.PersistentPreRun = func(cmd *cobra.Command, args []string) {
 		a.configureLogger(*verbosity)
@@ -180,6 +186,12 @@ func (a *App) verifyLoadedJob(spec job.Spec) error {
 	return nil
 }
 
+// startedByLaunchd reports whether launchd, not a shell or a script, started
+// this process.
+func (a *App) startedByLaunchd() bool {
+	return a.getppid() == 1
+}
+
 // prepareScope creates what this scope's jobs need on first use: the env
 // file and the runtime copy of summond that launchd runs. It returns the
 // runtime binary path. There is no separate install step.
@@ -201,6 +213,23 @@ func (a *App) scopeTarget() job.Target {
 		return job.TargetDaemon
 	}
 	return job.TargetAgent
+}
+
+// jobNotFoundError reports a job name that matches no job in this scope.
+type jobNotFoundError struct {
+	name  string
+	scope job.Target
+}
+
+func (e jobNotFoundError) Error() string {
+	if e.scope == job.TargetDaemon {
+		return fmt.Sprintf("no daemon job named %q; run sudo summond list to see daemon jobs, or summond list to see agent jobs", e.name)
+	}
+	return fmt.Sprintf("no agent job named %q; run summond list to see agent jobs, or sudo summond list to see daemon jobs", e.name)
+}
+
+func (e jobNotFoundError) Unwrap() error {
+	return os.ErrNotExist
 }
 
 // scopeMismatchError explains how to manage a job whose target belongs to
@@ -252,7 +281,7 @@ func (a *App) loadManagedSpec(arg string) (job.Spec, error) {
 	}
 	switch len(byName) {
 	case 0:
-		return job.Spec{}, fmt.Errorf("read job metadata: %w", os.ErrNotExist)
+		return job.Spec{}, jobNotFoundError{name: arg, scope: a.scopeTarget()}
 	case 1:
 		return byName[0], nil
 	default:

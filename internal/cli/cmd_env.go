@@ -340,11 +340,16 @@ Returns an error if the key does not exist.`,
 }
 
 func (a *App) newEnvListCommand() *cobra.Command {
+	var keysOnly bool
 	cmd := &cobra.Command{
-		Use:     "list",
-		Short:   "List all environment variables",
-		Example: `  summond env list`,
-		Args:    cobra.NoArgs,
+		Use:   "list",
+		Short: "List all environment variables",
+		Long: `List the shared environment variables as KEY=VALUE lines.
+
+The values can be secrets. Use --keys to print only the names.`,
+		Example: `  summond env list
+  summond env list --keys`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path, err := a.ensureEnvFile()
 			if err != nil {
@@ -364,6 +369,12 @@ func (a *App) newEnvListCommand() *cobra.Command {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
+				if keysOnly {
+					if _, err := fmt.Fprintln(a.stdout, k); err != nil {
+						return err
+					}
+					continue
+				}
 				if _, err := fmt.Fprintf(a.stdout, "%s=%s\n", k, env[k]); err != nil {
 					return err
 				}
@@ -371,5 +382,6 @@ func (a *App) newEnvListCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&keysOnly, "keys", false, "print only the names, not the values")
 	return cmd
 }

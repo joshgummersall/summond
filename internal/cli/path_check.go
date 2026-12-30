@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -107,6 +108,29 @@ func unsafeJobPaths(spec job.Spec, trustedUID uint32) []string {
 		check("working directory", spec.WorkingDir)
 	}
 	return problems
+}
+
+// warnMissingCommands warns on w about each job in specs whose command is a path
+// that is not an executable file. A bare name is skipped, because the job's
+// PATH can change before it runs. It only warns, because the file may be
+// installed later.
+func warnMissingCommands(w io.Writer, specs []job.Spec) {
+	for _, spec := range specs {
+		if !strings.Contains(spec.Command, "/") {
+			continue
+		}
+		path := spec.Command
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(spec.WorkingDir, path)
+		}
+		info, err := os.Stat(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			fmt.Fprintf(w, "summond: warning: job %q: command %s does not exist\n", spec.Name, path)
+		case err == nil && (info.IsDir() || info.Mode().Perm()&0o111 == 0):
+			fmt.Fprintf(w, "summond: warning: job %q: command %s is not an executable file\n", spec.Name, path)
+		}
+	}
 }
 
 // warnUnsafeDaemonJobs warns on w about each daemon job in specs whose
