@@ -145,8 +145,11 @@ func isValidEnvKey(key string) bool {
 	return len(key) > 0
 }
 
+var errNoAnswer = errors.New("no answer on stdin")
+
 // confirm prints a [y/N] prompt and reports whether the answer is y or yes.
-// An empty answer or end of input means no.
+// An empty answer means no. End of input before any answer is errNoAnswer, so
+// that a caller without a terminal learns that nothing was done.
 func (a *App) confirm(prompt string) (bool, error) {
 	_, err := fmt.Fprint(a.stdout, prompt)
 	if err != nil {
@@ -158,6 +161,12 @@ func (a *App) confirm(prompt string) (bool, error) {
 	line, err := a.promptReader.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
+	}
+	if err != nil && line == "" {
+		if _, err := fmt.Fprintln(a.stdout); err != nil {
+			return false, err
+		}
+		return false, errNoAnswer
 	}
 	answer := strings.TrimSpace(strings.ToLower(line))
 	return answer == "y" || answer == "yes", nil

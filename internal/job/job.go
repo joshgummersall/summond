@@ -159,10 +159,10 @@ func (s *Spec) Normalize() error {
 		return fmt.Errorf("invalid target %q", s.Target)
 	}
 	if s.Command == "" && s.ShellCommand == "" {
-		return errors.New("either command or shell command is required")
+		return errors.New("either command or shell_command is required")
 	}
 	if s.Command != "" && s.ShellCommand != "" {
-		return errors.New("command and shell command are mutually exclusive")
+		return errors.New("command and shell_command are mutually exclusive")
 	}
 	if s.WorkingDir != "" && !filepath.IsAbs(s.WorkingDir) {
 		return fmt.Errorf("working directory must be an absolute path: %q", s.WorkingDir)
@@ -494,9 +494,9 @@ func (s Schedule) NormalizeForTarget(target Target) error {
 			return err
 		}
 	case "":
-		return errors.New("schedule is required")
+		return errors.New("either schedule or trigger is required")
 	default:
-		return fmt.Errorf("invalid schedule kind %q", s.Kind)
+		return fmt.Errorf("invalid schedule kind %q (must be one of login, boot, hourly, daily, weekly, interval, calendar)", s.Kind)
 	}
 	return nil
 }
