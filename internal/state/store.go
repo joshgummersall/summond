@@ -301,21 +301,81 @@ func fileSize(path string) int64 {
 	return info.Size()
 }
 
+// KilledError is the error that restart and kill record for a run they stop.
+const KilledError = "killed"
+
+// maxRecentRuns is how many finished runs a job's state keeps.
+const maxRecentRuns = 10
+
+// RecordExecutionFinish records a finished run. restart and kill record the run
+// they stop, and the stopped process then records the same run itself, so a
+// record with the start time of an earlier one is merged into it, not counted
+// again.
 func (s *Store) RecordExecutionFinish(key string, record job.ExecutionRecord) error {
 	return s.updateRuntimeState(key, func(spec *job.Spec) {
+		merged := false
+		for i, old := range spec.RecentRuns {
+			if old.StartedAt.Equal(record.StartedAt) {
+				countRun(spec, old, -1)
+				record = mergeRecords(old, record)
+				spec.RecentRuns[i] = record
+				merged = true
+				break
+			}
+		}
+		countRun(spec, record, 1)
+		if !merged {
+			spec.RecentRuns = append([]job.ExecutionRecord{record}, spec.RecentRuns...)
+			if len(spec.RecentRuns) > maxRecentRuns {
+				spec.RecentRuns = spec.RecentRuns[:maxRecentRuns]
+			}
+		}
+		// A run that ends after a newer one started must not replace it as
+		// the last run.
+		if spec.LastStartedAt != nil && spec.LastStartedAt.After(record.StartedAt) {
+			return
+		}
 		spec.LastStartedAt = &record.StartedAt
 		spec.LastFinishedAt = record.FinishedAt
 		spec.LastExitCode = record.ExitCode
 		spec.LastError = record.Error
-		spec.RunCount++
-		if record.ExitCode != nil && *record.ExitCode == 0 && record.Error == "" {
-			spec.SuccessCount++
-		} else {
-			spec.FailureCount++
-		}
-		spec.RecentRuns = append([]job.ExecutionRecord{record}, spec.RecentRuns...)
-		if len(spec.RecentRuns) > 10 {
-			spec.RecentRuns = spec.RecentRuns[:10]
+	})
+}
+
+func countRun(spec *job.Spec, record job.ExecutionRecord, n int) {
+	spec.RunCount += n
+	if record.ExitCode != nil && *record.ExitCode == 0 && record.Error == "" {
+		spec.SuccessCount += n
+	} else {
+		spec.FailureCount += n
+	}
+}
+
+// mergeRecords combines two records of one run. The process's own record has
+// the exit code, so it wins, whichever comes first. A failed run that restart
+// or kill stopped keeps the error KilledError.
+func mergeRecords(old, new job.ExecutionRecord) job.ExecutionRecord {
+	record, other := new, old
+	if new.ExitCode == nil && old.ExitCode != nil {
+		record, other = old, new
+	}
+	if other.Error == KilledError && record.Error != "" {
+		record.Error = KilledError
+	}
+	return record
+}
+
+// ForgetLogRanges drops the recorded output ranges of the job's earlier runs
+// for a log that was rotated. path is the log's path.
+func (s *Store) ForgetLogRanges(key, path string) error {
+	return s.updateRuntimeState(key, func(spec *job.Spec) {
+		for i := range spec.RecentRuns {
+			if path == spec.StdoutPath {
+				spec.RecentRuns[i].StdoutRange = nil
+			}
+			if path == spec.StderrPath {
+				spec.RecentRuns[i].StderrRange = nil
+			}
 		}
 	})
 }

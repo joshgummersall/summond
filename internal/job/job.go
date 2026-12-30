@@ -87,6 +87,19 @@ type ExecutionRecord struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	ExitCode   *int       `json:"exit_code,omitempty"`
 	Error      string     `json:"error,omitempty"`
+	// Attempts counts the first try and its retries. It is 0 for a run that
+	// did not record it.
+	Attempts int `json:"attempts,omitempty"`
+	// StdoutRange and StderrRange locate the run's output in the job logs.
+	// They are nil when that output is not recorded or no longer in the log.
+	StdoutRange *LogRange `json:"stdout_range,omitempty"`
+	StderrRange *LogRange `json:"stderr_range,omitempty"`
+}
+
+// LogRange is the byte range [Start, End) of a log file.
+type LogRange struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
 }
 
 type Spec struct {
@@ -122,9 +135,9 @@ type Spec struct {
 	LastError               string            `json:"last_error,omitempty"`
 	LastStdoutOffset        int64             `json:"last_stdout_offset,omitempty"`
 	LastStderrOffset        int64             `json:"last_stderr_offset,omitempty"`
-	RunCount                int               `json:"run_count,omitempty"`
-	SuccessCount            int               `json:"success_count,omitempty"`
-	FailureCount            int               `json:"failure_count,omitempty"`
+	RunCount                int               `json:"run_count"`
+	SuccessCount            int               `json:"success_count"`
+	FailureCount            int               `json:"failure_count"`
 	RecentRuns              []ExecutionRecord `json:"recent_runs,omitempty"`
 	WatchFingerprints       map[string]string `json:"watch_fingerprints,omitempty"`
 }
@@ -159,10 +172,10 @@ func (s *Spec) Normalize() error {
 		return fmt.Errorf("invalid target %q", s.Target)
 	}
 	if s.Command == "" && s.ShellCommand == "" {
-		return errors.New("either command or shell command is required")
+		return errors.New("either command or shell_command is required")
 	}
 	if s.Command != "" && s.ShellCommand != "" {
-		return errors.New("command and shell command are mutually exclusive")
+		return errors.New("command and shell_command are mutually exclusive")
 	}
 	if s.WorkingDir != "" && !filepath.IsAbs(s.WorkingDir) {
 		return fmt.Errorf("working directory must be an absolute path: %q", s.WorkingDir)
@@ -494,9 +507,9 @@ func (s Schedule) NormalizeForTarget(target Target) error {
 			return err
 		}
 	case "":
-		return errors.New("schedule is required")
+		return errors.New("either schedule or trigger is required")
 	default:
-		return fmt.Errorf("invalid schedule kind %q", s.Kind)
+		return fmt.Errorf("invalid schedule kind %q (must be one of login, boot, hourly, daily, weekly, interval, calendar)", s.Kind)
 	}
 	return nil
 }

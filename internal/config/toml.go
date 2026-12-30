@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,9 +71,11 @@ type rawJob struct {
 	USB                     *rawUSB           `toml:"usb"`
 }
 
-// File is a loaded config file. Target applies to every job in the file.
+// File is a loaded config file. Target and Group apply to every job in the
+// file, and are set even when the file has no jobs.
 type File struct {
 	Target job.Target
+	Group  string
 	Specs  []job.Spec
 }
 
@@ -124,14 +127,16 @@ func Load(path string) (File, error) {
 
 	specs := make([]job.Spec, 0, len(names))
 	baseDir := filepath.Dir(absPath)
-	group := cfg.Group
-	if strings.TrimSpace(group) == "" {
+	group := strings.TrimSpace(cfg.Group)
+	if group == "" {
 		group = defaultGroup(absPath)
 	}
+	var problems []error
 	for _, name := range names {
 		spec, err := cfg.Jobs[name].toSpec(name, group)
 		if err != nil {
-			return File{}, fmt.Errorf("job %s: %w", name, err)
+			problems = append(problems, fmt.Errorf("job %s: %w", name, err))
+			continue
 		}
 		spec.Target = target
 		if window, ok := windows[spec.Schedule.Window]; ok {
@@ -140,14 +145,19 @@ func Load(path string) (File, error) {
 			spec.Schedule.WindowSet = true
 		}
 		if err := resolvePaths(&spec, baseDir); err != nil {
-			return File{}, fmt.Errorf("job %s: %w", spec.Name, err)
+			problems = append(problems, fmt.Errorf("job %s: %w", spec.Name, err))
+			continue
 		}
 		if err := spec.Normalize(); err != nil {
-			return File{}, fmt.Errorf("job %s: %w", spec.Name, err)
+			problems = append(problems, fmt.Errorf("job %s: %w", spec.Name, err))
+			continue
 		}
 		specs = append(specs, spec)
 	}
-	return File{Target: target, Specs: specs}, nil
+	if err := errors.Join(problems...); err != nil {
+		return File{}, err
+	}
+	return File{Target: target, Group: group, Specs: specs}, nil
 }
 
 func parseTarget(raw string) (job.Target, error) {
@@ -177,7 +187,7 @@ func unknownKeysError(undecoded []toml.Key) error {
 	if jobTarget {
 		return fmt.Errorf("%w (target applies to the whole file: move it to the top, before any [jobs] table)", err)
 	}
-	return err
+	return fmt.Errorf("%w (see 'summond apply --help' for the valid keys)", err)
 }
 
 var windowKinds = map[string]job.WindowKind{

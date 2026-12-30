@@ -13,6 +13,7 @@ func (a *App) newPlistCommand() *cobra.Command {
 		Short: "Print the job plist file",
 		Long: `Print the managed job's installed launchd plist file.
 
+The output includes the values of the job's own env, which can be secrets.
 Useful for verifying the generated plist or passing it to launchctl directly.
 Daemon plists are installed to /Library/LaunchDaemons/; agent plists to ~/Library/LaunchAgents/.`,
 		Example: `  summond plist my-job`,

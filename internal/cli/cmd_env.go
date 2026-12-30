@@ -145,8 +145,11 @@ func isValidEnvKey(key string) bool {
 	return len(key) > 0
 }
 
+var errNoAnswer = errors.New("no answer on stdin")
+
 // confirm prints a [y/N] prompt and reports whether the answer is y or yes.
-// An empty answer or end of input means no.
+// An empty answer means no. End of input before any answer is errNoAnswer, so
+// that a caller without a terminal learns that nothing was done.
 func (a *App) confirm(prompt string) (bool, error) {
 	_, err := fmt.Fprint(a.stdout, prompt)
 	if err != nil {
@@ -158,6 +161,12 @@ func (a *App) confirm(prompt string) (bool, error) {
 	line, err := a.promptReader.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
+	}
+	if err != nil && line == "" {
+		if _, err := fmt.Fprintln(a.stdout); err != nil {
+			return false, err
+		}
+		return false, errNoAnswer
 	}
 	answer := strings.TrimSpace(strings.ToLower(line))
 	return answer == "y" || answer == "yes", nil
@@ -331,11 +340,16 @@ Returns an error if the key does not exist.`,
 }
 
 func (a *App) newEnvListCommand() *cobra.Command {
+	var keysOnly bool
 	cmd := &cobra.Command{
-		Use:     "list",
-		Short:   "List all environment variables",
-		Example: `  summond env list`,
-		Args:    cobra.NoArgs,
+		Use:   "list",
+		Short: "List all environment variables",
+		Long: `List the shared environment variables as KEY=VALUE lines.
+
+The values can be secrets. Use --keys to print only the names.`,
+		Example: `  summond env list
+  summond env list --keys`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path, err := a.ensureEnvFile()
 			if err != nil {
@@ -355,6 +369,12 @@ func (a *App) newEnvListCommand() *cobra.Command {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
+				if keysOnly {
+					if _, err := fmt.Fprintln(a.stdout, k); err != nil {
+						return err
+					}
+					continue
+				}
 				if _, err := fmt.Fprintf(a.stdout, "%s=%s\n", k, env[k]); err != nil {
 					return err
 				}
@@ -362,5 +382,6 @@ func (a *App) newEnvListCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&keysOnly, "keys", false, "print only the names, not the values")
 	return cmd
 }

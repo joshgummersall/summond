@@ -277,7 +277,7 @@ stdout_path = "/tmp/custom.out"
 	}
 
 	_, err := LoadFile(path)
-	if err == nil || err.Error() != "unknown config key(s): jobs.cleanup.stdout_path" {
+	if err == nil || !strings.HasPrefix(err.Error(), "unknown config key(s): jobs.cleanup.stdout_path (see ") {
 		t.Fatalf("LoadFile() error = %v", err)
 	}
 }

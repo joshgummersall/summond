@@ -33,14 +33,26 @@ The top-level 'target' key sets the target of every job in the file: "agent" (th
 default) or "daemon". Apply agent configs with 'summond apply' and daemon configs with
 'sudo summond apply'; a config for the other scope is an error.
 
-Jobs are identified by their name within a group. The group defaults to a hash of the
-config file path, or the 'group' key at the top of the config file. Apply only manages
-jobs in groups present in the config — jobs in other groups are never pruned.
+Jobs are identified by their name within a group. The group is the 'group' key at the
+top of the config file, or a hash of the config file path. So moving a config that has
+no 'group' key makes new jobs and leaves the old ones installed. Apply only manages jobs
+in the config's own group; jobs in other groups are never pruned.
 
 If the config file removes a job that summond previously managed (within the same group),
 apply will prompt to prune it. Use --prune to remove orphaned jobs without prompting.
+Without a terminal or an answer on stdin, apply prunes nothing and exits with code 1.
 
-Exits with code 1 if any job fails to apply, even if other jobs succeeded.`,
+Apply and --dry-run print one line per job:
+  create     the job is new
+  update     its definition changed; it is reloaded, which stops a running job
+  load       its definition is unchanged but launchd does not have it loaded
+  unchanged  nothing to do; a running job keeps running
+
+Exits with code 1 if any job fails to apply, even if other jobs succeeded.
+
+Config file format, with every key:
+
+` + config.Example,
 		Example: `  summond apply
   summond apply path/to/jobs.toml
   summond apply --prune
@@ -65,11 +77,12 @@ Exits with code 1 if any job fails to apply, even if other jobs succeeded.`,
 				warnUnsafeDaemonJobs(a.stderr, file.Specs)
 			}
 			specs := file.Specs
+			warnMissingCommands(a.stderr, specs)
 			a.logger.Debug("loaded config", "path", filePath, "jobs", len(specs))
 			if err := a.checkCollisionsWithManagedJobs(specs); err != nil {
 				return err
 			}
-			orphanedSpecs, err := a.orphanedManagedJobs(specs)
+			orphanedSpecs, err := a.orphanedManagedJobs(file.Group, specs)
 			if err != nil {
 				return err
 			}
@@ -85,13 +98,16 @@ Exits with code 1 if any job fails to apply, even if other jobs succeeded.`,
 			for _, spec := range specs {
 				spec.EnvironmentFilePath = a.store.EnvFilePath()
 				spec.RuntimeBinaryPath = runtimePath
-				_, reloaded, err := a.applySpec(spec)
+				_, action, err := a.applySpec(spec)
 				if err != nil {
 					failures = append(failures, fmt.Sprintf("%s: %v", spec.Name, err))
 					continue
 				}
+				if _, err := fmt.Fprintf(a.stdout, "- %s: %s\n", action, spec.Name); err != nil {
+					return err
+				}
 				applied++
-				if !reloaded {
+				if action == actionUnchanged {
 					unchanged++
 				}
 			}
@@ -150,6 +166,9 @@ func (a *App) pruneManagedSpecs(pruneSpecs []job.Spec, autoApprove bool) (int, e
 
 	if !autoApprove {
 		approved, err := a.confirm("apply will remove these Summond-managed jobs. Continue? [y/N]: ")
+		if errors.Is(err, errNoAnswer) {
+			return 0, fmt.Errorf("jobs not pruned: %w; rerun with --prune to remove them", err)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -178,12 +197,13 @@ func (a *App) checkCollisionsWithManagedJobs(desired []job.Spec) error {
 	return checkJobCollisions(desired, existing)
 }
 
-func (a *App) orphanedManagedJobs(desiredSpecs []job.Spec) ([]job.Spec, error) {
+// orphanedManagedJobs returns the managed jobs in group that desiredSpecs does
+// not have. The group comes from the config file, not from desiredSpecs, so a
+// config with no jobs left still finds its orphans.
+func (a *App) orphanedManagedJobs(group string, desiredSpecs []job.Spec) ([]job.Spec, error) {
 	desired := make(map[string]struct{}, len(desiredSpecs))
-	groupFilter := make(map[string]struct{}, len(desiredSpecs))
 	for _, spec := range desiredSpecs {
 		desired[spec.ManagedKey()] = struct{}{}
-		groupFilter[spec.Group] = struct{}{}
 	}
 	existingSpecs, err := a.listManagedJobs()
 	if err != nil {
@@ -191,7 +211,7 @@ func (a *App) orphanedManagedJobs(desiredSpecs []job.Spec) ([]job.Spec, error) {
 	}
 	var orphaned []job.Spec
 	for _, spec := range existingSpecs {
-		if _, ok := groupFilter[spec.Group]; !ok {
+		if spec.Group != group {
 			continue
 		}
 		if _, ok := desired[spec.ManagedKey()]; !ok {
@@ -201,55 +221,84 @@ func (a *App) orphanedManagedJobs(desiredSpecs []job.Spec) ([]job.Spec, error) {
 	return orphaned, nil
 }
 
+// applyAction says what apply does to one job.
+type applyAction string
+
+const (
+	actionCreate    applyAction = "create"
+	actionUpdate    applyAction = "update"
+	actionLoad      applyAction = "load"
+	actionUnchanged applyAction = "unchanged"
+)
+
+// planApply decides what applying spec does, without changing anything. spec
+// must have the env file and runtime binary paths that apply installs with.
+func (a *App) planApply(spec job.Spec, hadPrevious, previousLoaded bool) applyAction {
+	if !hadPrevious {
+		return actionCreate
+	}
+	prepared, unchanged := a.plistUnchanged(spec)
+	switch {
+	case !unchanged:
+		return actionUpdate
+	case !previousLoaded:
+		return actionLoad
+	case a.verifyLoadedJob(prepared) != nil:
+		return actionUpdate
+	default:
+		return actionUnchanged
+	}
+}
+
 // applySpec installs spec and loads it into launchd. A loaded job whose
 // definition did not change is not reloaded: a reload stops a running job, and
 // that job may be the one that runs this apply.
-func (a *App) applySpec(spec job.Spec) (installed job.Spec, reloaded bool, err error) {
+func (a *App) applySpec(spec job.Spec) (installed job.Spec, action applyAction, err error) {
 	a.logger.Debug("reconciling job", "name", spec.Name, "target", spec.Target, "trigger", spec.Trigger, "schedule", spec.Schedule.Kind)
 	previous, hadPrevious, previousLoaded, err := a.captureApplyState(spec.ManagedKey())
 	if err != nil {
-		return job.Spec{}, false, err
+		return job.Spec{}, "", err
 	}
-	unchanged := previousLoaded && a.plistUnchanged(spec)
+	action = a.planApply(spec, hadPrevious, previousLoaded)
 	installed, err = a.store.Install(spec)
 	if err != nil {
-		return job.Spec{}, false, err
+		return job.Spec{}, "", err
 	}
-	if unchanged && a.verifyLoadedJob(installed) == nil {
+	if action == actionUnchanged {
 		a.logger.Debug("job unchanged, not reloading", "name", installed.Name)
-		return installed, false, nil
+		return installed, action, nil
 	}
 	if loaded, err := a.isLoaded(installed); err != nil {
 		a.logger.Debug("load-state check failed", "name", installed.Name, "error", err)
-		return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("load-state check failed: %w", err))
+		return installed, action, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("load-state check failed: %w", err))
 	} else if loaded {
 		a.logger.Debug("job already loaded, bootout before bootstrap", "name", installed.Name)
 		if err := a.runner.Bootout(installed); err != nil {
 			a.logger.Debug("bootout before bootstrap failed", "name", installed.Name, "error", err)
-			return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootout before bootstrap failed: %w", err))
+			return installed, action, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootout before bootstrap failed: %w", err))
 		}
 	}
 	if err := a.runner.Bootstrap(installed); err != nil {
 		a.logger.Debug("bootstrap failed", "name", installed.Name, "error", err)
-		return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootstrap failed: %w", err))
+		return installed, action, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, false, fmt.Errorf("bootstrap failed: %w", err))
 	}
 	if err := a.verifyLoadedJob(installed); err != nil {
 		a.logger.Debug("loaded job verification failed", "name", installed.Name, "error", err)
-		return installed, false, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, true, fmt.Errorf("loaded job verification failed: %w", err))
+		return installed, action, a.rollbackApplyFailure(installed, previous, hadPrevious, previousLoaded, true, fmt.Errorf("loaded job verification failed: %w", err))
 	}
-	return installed, true, nil
+	return installed, action, nil
 }
 
 // plistUnchanged reports whether installing spec would write the plist that is
-// already on disk. The plist holds the spec checksum, so this also covers
+// already on disk, and returns spec as install would write it. The plist holds the spec checksum, so this also covers
 // fields that launchd does not see, such as the command.
-func (a *App) plistUnchanged(spec job.Spec) bool {
+func (a *App) plistUnchanged(spec job.Spec) (job.Spec, bool) {
 	prepared, content, err := a.store.PrepareInstall(spec)
 	if err != nil {
-		return false
+		return spec, false
 	}
 	current, err := os.ReadFile(prepared.PlistPath)
-	return err == nil && bytes.Equal(current, content)
+	return prepared, err == nil && bytes.Equal(current, content)
 }
 
 func (a *App) captureApplyState(key string) (job.Spec, bool, bool, error) {
@@ -332,12 +381,12 @@ func (a *App) printApplyPlan(specs []job.Spec, orphanedSpecs []job.Spec, prune b
 	return err
 }
 
-func (a *App) describeApplyAction(spec job.Spec) (string, error) {
-	if _, err := a.store.Load(spec.ManagedKey()); err == nil {
-		return "update", nil
-	} else if errors.Is(err, os.ErrNotExist) {
-		return "create", nil
-	} else {
+func (a *App) describeApplyAction(spec job.Spec) (applyAction, error) {
+	spec.EnvironmentFilePath = a.store.EnvFilePath()
+	spec.RuntimeBinaryPath = a.store.RuntimeBinaryPath()
+	_, hadPrevious, previousLoaded, err := a.captureApplyState(spec.ManagedKey())
+	if err != nil {
 		return "", err
 	}
+	return a.planApply(spec, hadPrevious, previousLoaded), nil
 }

@@ -92,3 +92,14 @@ func TestUninstallCancelSkipsChanges(t *testing.T) {
 		t.Fatalf("unexpected prompt output: %q", got)
 	}
 }
+
+func TestUninstallFailsAtEndOfInput(t *testing.T) {
+	app := newTestApp(t)
+	err := app.run([]string{"uninstall"})
+	if err == nil || !strings.Contains(err.Error(), "rerun with --yes") {
+		t.Fatalf("uninstall error = %v, want a pointer to --yes", err)
+	}
+	if _, err := os.Stat(app.store.Paths().Home); err != nil {
+		t.Fatalf("state home removed: %v", err)
+	}
+}

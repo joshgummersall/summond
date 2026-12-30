@@ -45,7 +45,8 @@ summond uninstall removes agent jobs and agent state. sudo summond uninstall rem
 daemon jobs and daemon state. Each run boots its jobs out of launchd and deletes their
 plists, log files, and the summond state directory for that scope.
 
-This is a destructive operation. Run 'summond list' first to see what will be removed.`,
+Without a terminal or an answer on stdin, uninstall removes nothing and exits with code
+1; use --yes there. This is a destructive operation. Run 'summond list' first to see what will be removed.`,
 		Example: `  summond uninstall
   summond uninstall --yes`,
 		Args: cobra.NoArgs,
@@ -60,6 +61,9 @@ This is a destructive operation. Run 'summond list' first to see what will be re
 			}
 			if !yes {
 				approved, err := a.confirm("Proceed with uninstall? [y/N]: ")
+				if errors.Is(err, errNoAnswer) {
+					return fmt.Errorf("nothing uninstalled: %w; rerun with --yes to confirm", err)
+				}
 				if err != nil {
 					return err
 				}

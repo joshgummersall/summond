@@ -118,7 +118,7 @@ func TestApplyConfig(t *testing.T) {
 	if got, want := spec.EnvironmentFilePath, app.store.EnvFilePath(); got != want {
 		t.Fatalf("EnvironmentFilePath = %q, want %q", got, want)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n" {
+	if got := stdout.String(); got != "- create: cleanup\napplied 1 job(s)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 }
@@ -193,7 +193,7 @@ func TestApplyDefaultsToSummondTomlInWorkingDirectory(t *testing.T) {
 	if len(runner.bootstrapped) != 1 || runner.bootstrapped[0] != "cleanup" {
 		t.Fatalf("bootstrapped = %#v", runner.bootstrapped)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n" {
+	if got := stdout.String(); got != "- create: cleanup\napplied 1 job(s)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 }
@@ -461,7 +461,7 @@ func TestApplyUsesChecksumForVerificationWhenAvailable(t *testing.T) {
 	if err := app.run([]string{"apply", configPath}); err != nil {
 		t.Fatalf("apply error = %v", err)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n1 unchanged, not reloaded (to restart one: summond restart <name>)\n" {
+	if got := stdout.String(); got != "- unchanged: cleanup\napplied 1 job(s)\n1 unchanged, not reloaded (to restart one: summond restart <name>)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 }
@@ -483,7 +483,6 @@ func TestApplyPrunePromptDefaultsToNo(t *testing.T) {
 		pruned bool
 	}{
 		{name: "empty answer", stdin: "\n", pruned: false},
-		{name: "end of input", stdin: "", pruned: false},
 		{name: "no", stdin: "n\n", pruned: false},
 		{name: "y", stdin: "y\n", pruned: true},
 		{name: "yes", stdin: "yes\n", pruned: true},
@@ -613,7 +612,7 @@ func TestApplyPrunesManagedJobsMissingFromConfigWithFlag(t *testing.T) {
 	if err := app.run([]string{"apply", "--prune", pruneConfigPath}); err != nil {
 		t.Fatalf("apply error = %v", err)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\njobs to prune:\n- sync\npruned 1 job(s)\n" {
+	if got := stdout.String(); got != "- update: cleanup\napplied 1 job(s)\njobs to prune:\n- sync\npruned 1 job(s)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 	if !containsString(runner.bootedOut, "sync") {
@@ -751,7 +750,7 @@ func TestApplyWithPruneReportsNoJobsToPrune(t *testing.T) {
 	if err := app.run([]string{"apply", "--prune", configPath}); err != nil {
 		t.Fatalf("apply error = %v", err)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n1 unchanged, not reloaded (to restart one: summond restart <name>)\n" {
+	if got := stdout.String(); got != "- unchanged: cleanup\napplied 1 job(s)\n1 unchanged, not reloaded (to restart one: summond restart <name>)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 }
@@ -826,7 +825,7 @@ func TestApplyDaemonConfigInDaemonScope(t *testing.T) {
 	if err := app.run([]string{"apply", configPath}); err != nil {
 		t.Fatalf("apply error = %v", err)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n" {
+	if got := stdout.String(); got != "- create: cleanup\napplied 1 job(s)\n" {
 		t.Fatalf("stdout = %q", got)
 	}
 	spec, err := app.loadManagedSpec("cleanup")
@@ -956,7 +955,94 @@ func TestApplyLoadsUnchangedJobThatIsNotLoaded(t *testing.T) {
 	if got := strings.Join(runner.bootstrapped, ","); got != "cleanup" {
 		t.Errorf("bootstrapped = %q, want cleanup", got)
 	}
-	if got := stdout.String(); got != "applied 1 job(s)\n" {
+	if got := stdout.String(); got != "- load: cleanup\napplied 1 job(s)\n" {
 		t.Errorf("stdout = %q", got)
+	}
+}
+
+func TestApplyPrunePromptFailsAtEndOfInput(t *testing.T) {
+	app := newTestApp(t)
+	app.stdout = &bytes.Buffer{}
+	configPath := writeTestConfig(t, "[jobs.cleanup]", `command = "/bin/echo"`, `schedule = "daily"`)
+	if err := app.run([]string{"apply", configPath}); err != nil {
+		t.Fatalf("apply error = %v", err)
+	}
+	if err := os.WriteFile(configPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := app.run([]string{"apply", configPath})
+	if err == nil || !strings.Contains(err.Error(), "rerun with --prune") {
+		t.Fatalf("apply error = %v, want a pointer to --prune", err)
+	}
+	if _, err := app.loadManagedSpec("cleanup"); err != nil {
+		t.Fatalf("job was removed: %v", err)
+	}
+}
+
+func TestApplyPrunesLastJobOfConfig(t *testing.T) {
+	app := newTestApp(t)
+	configPath := writeTestConfig(t, "[jobs.cleanup]", `command = "/bin/echo"`, `schedule = "daily"`)
+	if err := app.run([]string{"apply", configPath}); err != nil {
+		t.Fatalf("apply error = %v", err)
+	}
+	if err := app.run([]string{"add", "other", "--schedule", "daily", "--", "/bin/echo"}); err != nil {
+		t.Fatalf("add error = %v", err)
+	}
+	if err := os.WriteFile(configPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.run([]string{"apply", "--prune", configPath}); err != nil {
+		t.Fatalf("prune error = %v", err)
+	}
+	if _, err := app.loadManagedSpec("cleanup"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleanup error = %v, want not exist", err)
+	}
+	if _, err := app.loadManagedSpec("other"); err != nil {
+		t.Fatalf("job outside the config was pruned: %v", err)
+	}
+}
+
+func TestApplyDryRunMatchesApply(t *testing.T) {
+	app := newTestApp(t)
+	var stdout bytes.Buffer
+	app.stdout = &stdout
+	runner := app.runner.(*fakeRunner)
+	configPath := filepath.Join(t.TempDir(), "summond.toml")
+	job := func(name, minute string) string {
+		return "[jobs." + name + "]\ncommand = \"/bin/echo\"\nschedule = \"hourly\"\nminute = " + minute + "\n"
+	}
+	write := func(jobs ...string) {
+		t.Helper()
+		if err := os.WriteFile(configPath, []byte(strings.Join(jobs, "")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(job("edited", "1"), job("lost", "2"), job("same", "3"))
+	if err := app.run([]string{"apply", configPath}); err != nil {
+		t.Fatalf("apply error = %v", err)
+	}
+	write(job("edited", "9"), job("lost", "2"), job("same", "3"), job("new", "4"))
+	runner.printErr = map[string]error{"lost": errors.New("Could not find service")}
+	want := map[string]string{"edited": "update", "lost": "load", "same": "unchanged", "new": "create"}
+
+	runner.printCalls = nil
+	stdout.Reset()
+	if err := app.run([]string{"apply", "--dry-run", configPath}); err != nil {
+		t.Fatalf("dry-run error = %v", err)
+	}
+	for name, action := range want {
+		if line := "- " + action + " agent job: " + name + " "; !strings.Contains(stdout.String(), line) {
+			t.Errorf("dry run lacks %q: %s", line, stdout.String())
+		}
+	}
+	runner.printCalls = nil
+	stdout.Reset()
+	if err := app.run([]string{"apply", configPath}); err != nil {
+		t.Fatalf("apply error = %v", err)
+	}
+	for name, action := range want {
+		if line := "- " + action + ": " + name + "\n"; !strings.Contains(stdout.String(), line) {
+			t.Errorf("apply lacks %q: %s", line, stdout.String())
+		}
 	}
 }
